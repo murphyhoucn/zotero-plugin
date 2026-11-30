@@ -24,3 +24,5 @@ annotate-pdf-done-cleaned = Removed { $count } annotation(s) left by a previous 
 annotate-pdf-error-generic = Failed to write annotations: { $message }
 annotate-pdf-done-adopted = Imported { $count } annotation(s) from the file into Zotero (now editable)
 annotate-pdf-done-trashed = Moved { $count } duplicate read-only annotation(s) to the trash
+annotate-pdf-error-damaged = Write aborted: the rewritten PDF failed the integrity check ({ $reason }). The original file was NOT modified.
+annotate-pdf-error-file-changed = The file changed on disk while annotations were being written (probably cloud sync). Nothing was written — try again.

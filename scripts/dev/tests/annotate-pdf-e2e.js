@@ -542,6 +542,25 @@
 			};
 		});
 
+		/* ---- 5f. the verification blocks a damaging rewrite ------------- */
+		await guard("verify-blocks-damage", async () => {
+			// Take the test PDF and point its page /Contents at a non-existent
+			// object: this is exactly the damage Zotero's rewriter can produce.
+			const good = buildPdf("Verification fixture with enough text to compare");
+			const txt = new TextDecoder("latin1").decode(good);
+			if (!txt.includes("/Contents 4 0 R")) {
+				throw new Error("fixture layout changed");
+			}
+			const broken = new TextEncoder().encode(txt.replace("/Contents 4 0 R", "/Contents 9 0 R"));
+			const result = await A.verifyRewrite(good, broken, "");
+			// must be rejected
+			return {
+				rejected: result.ok === false,
+				reason: result.reason,
+				failures: result.failures,
+			};
+		});
+
 		/* ---- 6. open reader on the original: no duplicate imports ------- */
 		await guard("reader-open-original", () => withTimeout((async () => {
 			const before = attachment.getAnnotations().length;

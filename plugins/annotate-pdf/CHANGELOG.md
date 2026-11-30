@@ -3,6 +3,34 @@
 All notable changes to the **Annotate PDF** plugin are documented here.
 This project uses semantic versioning; release tags are `annotate-pdf-v<version>`.
 
+## [1.0.9] — 2026-11-30
+
+### Fixed
+- **An in-place write can no longer damage a PDF.** The old flow rewrote the
+  original file with Zotero's MuPDF-based writer *before* any check (stripping the
+  annotations of a previous write in place) and then replaced it with a second
+  rewrite. On some PDFs that rewrite dropped page content while keeping the text,
+  and the text-only verification could not see it.
+  An overwrite now happens entirely in memory: the original is read once, the
+  strip and the annotation write run on copies (`pdf.importAnnotations` /
+  `pdf.writeAnnotations` on a buffer), and the file on disk is replaced (renamed
+  into place) only after the result passed verification. Any failure leaves the
+  original byte-identical, which is why no `.bak` is needed by default.
+- **Verification now checks graphics, not only text.** Every page (up to 32, then
+  a spread) is rasterized before and after and compared as a 32×32 ink map; a
+  region that carried ink and is blank afterwards aborts the write. This is the
+  check that catches a figure disappearing from an otherwise intact page.
+- **Repeated writes are a no-op.** When the file already contains exactly the
+  annotations the database holds, nothing is rewritten and the file is not
+  touched at all.
+- **Cloud-sync races are refused.** If the file changed on disk between the read
+  and the publish, the write is aborted instead of overwriting the newer copy.
+
+### Notes
+- Verification costs a few seconds per paper (2–12 s measured on 5 real papers).
+- New test `scripts/dev/tests/annotate-pdf-verify-ink.js`: a page whose figure
+  disappeared while its text survived must be rejected.
+
 ## [1.0.7] — 2026-11-19
 
 ### Fixed

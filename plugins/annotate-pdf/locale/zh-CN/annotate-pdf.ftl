@@ -24,3 +24,5 @@ annotate-pdf-done-cleaned = 已清理上次写入遗留的 { $count } 条标注
 annotate-pdf-error-generic = 写入标注失败：{ $message }
 annotate-pdf-done-adopted = 已把文件里 { $count } 条外部标注导入 Zotero（现在可编辑）
 annotate-pdf-done-trashed = 已把 { $count } 条重复的只读标注移入回收站
+annotate-pdf-error-damaged = 已中止写入：重写后的 PDF 未通过完整性校验（{ $reason }）；原文件未被修改。
+annotate-pdf-error-file-changed = 写入过程中文件在磁盘上被改动（通常是云同步）。本次未写入任何内容，请重试。

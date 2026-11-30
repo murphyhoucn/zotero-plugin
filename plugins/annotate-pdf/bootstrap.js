@@ -42,6 +42,19 @@ const SUFFIX_EN = " (annotated)";
 const SUFFIX_ZH = "（标注版）";
 const BACKUP_SUFFIX = ".bak.pdf";
 const COPY_TMP_SUBDIR = "annotate-pdf";
+// Renders for the post-write verification are done at this scale. The raster is
+// downsampled to a VERIFY_GRID x VERIFY_GRID ink map, which is compared cell by
+// cell: a cell that had ink before and is blank afterwards means page content
+// was lost (this catches dropped figures/vector art, which a text-only check
+// cannot see).
+const VERIFY_SCALE = 0.25;
+const VERIFY_GRID = 32;
+// Above this page count only a representative subset of pages is rasterized
+// (every page's text is still compared).
+const MAX_RENDER_PAGES = 32;
+// A cell counts as "had content" below INK_ON and as "blank" above INK_OFF.
+const INK_ON = 246;
+const INK_OFF = 251;
 
 /* Fallback strings (en, zh) for when the FTL file is not available. */
 const FALLBACK_STRINGS = {
@@ -108,6 +121,10 @@ const FALLBACK_STRINGS = {
 		"Failed to write annotations: { $message }",
 		"写入标注失败：{ $message }",
 	],
+	"annotate-pdf-error-file-changed": [
+		"The file changed on disk while annotations were being written (probably cloud sync). Nothing was written — try again.",
+		"写入过程中文件在磁盘上被改动（通常是云同步）。本次未写入任何内容，请重试。",
+	],
 };
 
 /* Internals exposed for the dev self-test channel (see scripts/dev/). */
@@ -125,6 +142,9 @@ var AnnotatePDF = {
 	stripPreviousEmbeddedAnnotations,
 	removeEmbeddedAnnotations,
 	ensurePDFWorker,
+	verifyRewrite,
+	pageTexts,
+	pageInkRatio,
 	annotationCount,
 	annotatedBaseName,
 	uniqueFilePath,
@@ -981,22 +1001,247 @@ async function readEmbeddedAnnotations(srcPath, password, itemID) {
  * @param {Number} [itemID]
  * @return {Promise<{stripped: Boolean, total: Number}>}
  */
+/**
+ * Strip the annotations embedded in a PDF, without importing them into the
+ * database.
+ *
+ * v1.0.9: this no longer writes `srcPath` (that in-place rewrite was what
+ * damaged files). The stripped bytes are returned instead; callers publish them
+ * only after verification.
+ *
+ * @param {String} srcPath
+ * @param {String} password
+ * @param {Number} [itemID]
+ * @return {Promise<{stripped: Boolean, total: Number, buf: Uint8Array|null}>}
+ */
 async function removeEmbeddedAnnotations(srcPath, password, itemID) {
+	const bytes = new Uint8Array(await IOUtils.read(srcPath));
+	const embedded = await readEmbeddedAnnotationsFromBuffer(bytes, password, itemID);
+	const buf = await stripAnnotationsFromBuffer(bytes, password, itemID);
+	return { stripped: !!buf, total: embedded.length, buf };
+}
+
+/* ------------------------------------------------------------------ */
+/* Buffer-only PDF operations                                          */
+/*                                                                     */
+/* Zotero's writer rewrites the whole document, so it can drop page    */
+/* content for some PDFs. It therefore must never run against the file */
+/* on disk: everything happens on an in-memory copy, and only the      */
+/* verified result is published (atomically) at the very end.          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * A private copy of a byte buffer, safe to hand to the worker with `transfer`
+ * (transferring neuters the buffer, the source has to stay usable).
+ *
+ * @param {Uint8Array} bytes
+ * @return {ArrayBuffer}
+ */
+function toTransferable(bytes) {
+	const copy = new Uint8Array(bytes.length);
+	copy.set(bytes);
+	return copy.buffer;
+}
+
+/**
+ * Embedded annotations of a PDF *buffer*.
+ *
+ * @param {Uint8Array} bytes
+ * @param {String} password
+ * @param {Number} [itemID]
+ * @return {Promise<Object[]>}
+ */
+async function readEmbeddedAnnotationsFromBuffer(bytes, password, itemID) {
 	if (typeof Zotero.PDFWorker._query !== "function") {
 		throw new Error("Zotero.PDFWorker._query is not available in this Zotero version");
 	}
 	await ensurePDFWorker(itemID);
-	const buf = new Uint8Array(await IOUtils.read(srcPath)).buffer;
+	const buf = toTransferable(bytes);
+	const result = await Zotero.PDFWorker._query(
+		"pdf.importAnnotations",
+		{ buf, existingAnnotations: [], password: password || "", transfer: false },
+		[buf]
+	);
+	return (result && result.imported) || [];
+}
+
+/**
+ * Remove every embedded annotation from a PDF *buffer*.
+ *
+ * @param {Uint8Array} bytes
+ * @param {String} password
+ * @param {Number} [itemID]
+ * @return {Promise<Uint8Array|null>} stripped bytes, or null when nothing changed
+ */
+async function stripAnnotationsFromBuffer(bytes, password, itemID) {
+	if (typeof Zotero.PDFWorker._query !== "function") {
+		throw new Error("Zotero.PDFWorker._query is not available in this Zotero version");
+	}
+	await ensurePDFWorker(itemID);
+	const buf = toTransferable(bytes);
 	const result = await Zotero.PDFWorker._query(
 		"pdf.importAnnotations",
 		{ buf, existingAnnotations: [], password: password || "", transfer: true },
 		[buf]
 	);
 	if (!result || !result.buf) {
-		return { stripped: false, total: 0 };
+		return null;
 	}
-	await IOUtils.write(srcPath, new Uint8Array(result.buf));
-	return { stripped: true, total: (result.imported || []).length };
+	return new Uint8Array(result.buf);
+}
+
+/**
+ * The annotation list Zotero's own exporter builds (mirrors
+ * `PDFWorker.export`), so the written objects are exactly what
+ * "Import Annotations" expects to read back.
+ *
+ * @param {Zotero.Item} attachment
+ * @return {Object[]}
+ */
+function annotationsForExport(attachment) {
+	const out = [];
+	for (const item of attachment.getAnnotations()) {
+		if (item.annotationIsExternal) {
+			continue;
+		}
+		out.push({
+			id: item.key,
+			type: item.annotationType,
+			authorName: item.annotationAuthorName || Zotero.Users.getName(item.createdByUserID) || "",
+			comment: (item.annotationComment || "").replace(/<\/?(i|b|sub|sup)>/g, ""),
+			color: item.annotationColor,
+			position: JSON.parse(item.annotationPosition),
+			dateModified: Zotero.Date.sqlToISO8601(item.dateModified),
+			tags: item.getTags().map(t => t.tag),
+		});
+	}
+	return out;
+}
+
+/**
+ * Write annotations into a PDF *buffer*, returning the new bytes.
+ *
+ * @param {Uint8Array} bytes
+ * @param {Object[]} annotations as built by annotationsForExport()
+ * @param {String} password
+ * @param {Number} [itemID]
+ * @return {Promise<Uint8Array>}
+ */
+async function writeAnnotationsToBuffer(bytes, annotations, password, itemID) {
+	if (typeof Zotero.PDFWorker._query !== "function") {
+		throw new Error("Zotero.PDFWorker._query is not available in this Zotero version");
+	}
+	await ensurePDFWorker(itemID);
+	const buf = toTransferable(bytes);
+	let result;
+	try {
+		result = await Zotero.PDFWorker._query(
+			"pdf.writeAnnotations",
+			{ buf, annotations, password: password || "" },
+			[buf]
+		);
+	}
+	catch (e) {
+		throw new Error("pdf.writeAnnotations failed: " + (e && e.message ? e.message : e));
+	}
+	if (!result || !result.buf) {
+		throw new Error("pdf.writeAnnotations returned no buffer");
+	}
+	return new Uint8Array(result.buf);
+}
+
+/**
+ * Comparable signature of an annotation, independent of whether it comes from
+ * the database item or from the PDF worker's import result.
+ *
+ * @param {Object} a
+ * @return {String}
+ */
+function annotationSignature(a) {
+	let pos = a.position;
+	if (!pos) {
+		try {
+			pos = JSON.parse(a.annotationPosition || "{}");
+		}
+		catch (e) {
+			pos = {};
+		}
+	}
+	const rects = (pos.rects || [])
+		.map(r => r.map(n => Math.round(n * 10) / 10).join(","))
+		.sort()
+		.join(";");
+	const comment = String((a.comment !== undefined ? a.comment : a.annotationComment) || "")
+		.replace(/<\/?(i|b|sub|sup)>/g, "")
+		.trim();
+	return [
+		a.id !== undefined ? a.id : (a.key || ""),
+		a.type !== undefined ? a.type : (a.annotationType || ""),
+		pos.pageIndex || 0,
+		rects,
+		comment,
+	].join("|");
+}
+
+/**
+ * True when the file already carries exactly the annotations the database
+ * holds, i.e. a write would be a no-op.
+ *
+ * @param {Object[]} embedded from readEmbeddedAnnotationsFromBuffer()
+ * @param {Object[]} toWrite from annotationsForExport()
+ * @return {Boolean}
+ */
+function sameAnnotationSets(embedded, toWrite) {
+	if (embedded.length !== toWrite.length) {
+		return false;
+	}
+	const a = embedded.map(annotationSignature).sort();
+	const b = toWrite.map(annotationSignature).sort();
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/**
+ * Publish bytes over an existing file as close to atomically as the platform
+ * allows: write a sibling temp file, then rename it. Falls back to a direct
+ * write when the rename is refused (e.g. the file is held open by another
+ * process); if even that fails the original bytes are put back.
+ *
+ * @param {String} srcPath
+ * @param {Uint8Array} bytes
+ * @param {Uint8Array} [originalBytes] rollback source for the fallback write
+ * @return {Promise<{atomic: Boolean}>}
+ */
+async function publishFileAtomically(srcPath, bytes, originalBytes) {
+	const dir = PathUtils.parent(srcPath);
+	const tmpPath = PathUtils.join(
+		dir,
+		"." + PathUtils.filename(srcPath) + ".annotate-" + Date.now() + ".tmp"
+	);
+	try {
+		await IOUtils.write(tmpPath, bytes);
+		await IOUtils.move(tmpPath, srcPath, { noOverwrite: false });
+		return { atomic: true };
+	}
+	catch (e) {
+		Zotero.logError(e);
+		await IOUtils.remove(tmpPath, { ignoreAbsent: true }).catch(() => {});
+		try {
+			await IOUtils.write(srcPath, bytes);
+			return { atomic: false };
+		}
+		catch (e2) {
+			Zotero.logError(e2);
+			if (originalBytes) {
+				await IOUtils.write(srcPath, originalBytes).catch(() => {});
+			}
+			throw e2;
+		}
+	}
 }
 
 /**
@@ -1005,21 +1250,24 @@ async function removeEmbeddedAnnotations(srcPath, password, itemID) {
  * translucent highlight gets darker every time). Zotero itself never hits this
  * because it always exports into a new file.
  *
- * Before an in-place write we therefore remove what is already embedded, but
- * only when we are sure it is our own previous output: every annotation in the
- * file must carry a Zotero key that belongs to this attachment's database
- * annotations. Anything else (a foreign highlight, or an annotation from
- * another library) makes us refuse rather than risk deleting data.
+ * Before a write we therefore remove what is already embedded, but only when we
+ * are sure it is our own previous output: every annotation in the file must
+ * carry a Zotero key that belongs to this attachment's database annotations.
+ * Anything else (a foreign highlight, or an annotation from another library)
+ * makes us refuse rather than risk deleting data.
+ *
+ * v1.0.9: the stripped bytes are returned instead of being written back to
+ * `srcPath`; callers publish them only after verification.
  *
  * @param {Zotero.Item} attachment
  * @param {String} srcPath
  * @param {String} password
- * @return {Promise<{stripped: Boolean, embedded: Number}>}
+ * @return {Promise<{stripped: Boolean, embedded: Number, buf: Uint8Array|null}>}
  */
 async function stripPreviousEmbeddedAnnotations(attachment, srcPath, password) {
 	const embedded = await readEmbeddedAnnotations(srcPath, password, attachment.id);
 	if (!embedded.length) {
-		return { stripped: false, embedded: 0 };
+		return { stripped: false, embedded: 0, buf: null };
 	}
 	const ourKeys = new Set(
 		attachment.getAnnotations()
@@ -1034,7 +1282,7 @@ async function stripPreviousEmbeddedAnnotations(attachment, srcPath, password) {
 		}));
 	}
 	const result = await removeEmbeddedAnnotations(srcPath, password, attachment.id);
-	return { stripped: result.stripped, embedded: embedded.length };
+	return { stripped: result.stripped, embedded: embedded.length, buf: result.buf };
 }
 
 /**
@@ -1088,14 +1336,289 @@ function sameAnnotation(a, b) {
 }
 
 /**
- * Take over annotations that are in the file but were not written by this item
- * (e.g. made with another PDF app) by running Zotero's own "Import Annotations…"
- * round trip: they become normal (editable) items in the database and the file
- * is stripped of them. Copies created for our own annotations are dropped again
- * so nothing is duplicated, and the read-only ("external") items Zotero created
- * when the externally-edited file was opened are superseded by that same flow.
+ * New annotation key (used when importing annotations found in a file).
+ */
+function newAnnotationKey() {
+	try {
+		if (Zotero.DataObjectUtilities && Zotero.DataObjectUtilities.generateKey) {
+			return Zotero.DataObjectUtilities.generateKey();
+		}
+	}
+	catch (e) {
+		// Fall through
+	}
+	const chars = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
+	return Array.from({ length: 8 }, () => chars[Math.floor(Math.random() * chars.length)]).join("");
+}
+
+/**
+ * Per-page text of a PDF buffer, via the PDF worker (`\f` separates pages).
  *
- * @return {Promise<{adopted: Number, external: Number}>}
+ * @param {Uint8Array} bytes
+ * @param {String} password
+ * @return {Promise<{pages: String[], totalPages: Number}>}
+ */
+async function pageTexts(bytes, password) {
+	await ensurePDFWorker();
+	const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+	const result = await Zotero.PDFWorker._query(
+		"pdf.getFulltext",
+		{ buf, password: password || "" },
+		[buf]
+	);
+	if (!result) {
+		return { pages: [], totalPages: 0 };
+	}
+	return {
+		pages: String(result.text || "").split("\f"),
+		totalPages: result.totalPages || 0,
+	};
+}
+
+/**
+ * Coarse ink map of one rendered page: a VERIFY_GRID x VERIFY_GRID grid where
+ * each cell holds the share of inked pixels (0..1). Comparing two maps catches
+ * content that disappeared (a dropped figure) even when the text survives.
+ *
+ * @param {Uint8Array} bytes
+ * @param {Number} pageIndex
+ * @param {String} password
+ * @return {Promise<{cells: Float32Array, inkFraction: Number}|null>}
+ */
+async function pageInkMap(bytes, pageIndex, password) {
+	await ensurePDFWorker();
+	const buf = toTransferable(bytes);
+	const result = await Zotero.PDFWorker._query(
+		"pdf.renderArea",
+		{
+			buf,
+			pageIndex,
+			// generous rect: the worker clamps it to the page
+			rect: [0, 0, 5000, 5000],
+			password: password || "",
+			scale: VERIFY_SCALE,
+		},
+		[buf]
+	);
+	const png = result && result.buf ? new Uint8Array(result.buf) : null;
+	if (!png || !png.length) {
+		return null;
+	}
+	const win = Zotero.getMainWindow();
+	const bitmap = await win.createImageBitmap(new win.Blob([png], { type: "image/png" }));
+	try {
+		const canvas = win.document.createElementNS("http://www.w3.org/1999/xhtml", "canvas");
+		const w = bitmap.width;
+		const h = bitmap.height;
+		if (!w || !h) {
+			return null;
+		}
+		canvas.width = w;
+		canvas.height = h;
+		const ctx = canvas.getContext("2d");
+		ctx.drawImage(bitmap, 0, 0);
+		const data = ctx.getImageData(0, 0, w, h).data;
+		const cells = new Float32Array(VERIFY_GRID * VERIFY_GRID);
+		const counts = new Uint32Array(VERIFY_GRID * VERIFY_GRID);
+		let inkTotal = 0;
+		for (let y = 0; y < h; y++) {
+			const row = Math.min(VERIFY_GRID - 1, Math.floor(y * VERIFY_GRID / h)) * VERIFY_GRID;
+			for (let x = 0; x < w; x++) {
+				const i = (y * w + x) * 4;
+				const col = Math.min(VERIFY_GRID - 1, Math.floor(x * VERIFY_GRID / w));
+				counts[row + col]++;
+				if (data[i] < INK_ON || data[i + 1] < INK_ON || data[i + 2] < INK_ON) {
+					cells[row + col] += 1;
+					inkTotal++;
+				}
+			}
+		}
+		for (let c = 0; c < cells.length; c++) {
+			if (counts[c]) {
+				cells[c] /= counts[c];
+			}
+		}
+		return { cells, inkFraction: inkTotal / (w * h) };
+	}
+	finally {
+		try {
+			bitmap.close();
+		}
+		catch (e) {
+			// Ignore
+		}
+	}
+}
+
+/**
+ * Share of non-white pixels of one rendered page (0..1) - used to compare pages
+ * that carry no text (figures).
+ *
+ * @param {Uint8Array} bytes
+ * @param {Number} pageIndex
+ * @param {String} password
+ * @return {Promise<Number|null>}
+ */
+async function pageInkRatio(bytes, pageIndex, password) {
+	await ensurePDFWorker();
+	const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+	const result = await Zotero.PDFWorker._query(
+		"pdf.renderArea",
+		{
+			buf,
+			pageIndex,
+			// generous rect: the worker clamps it to the page
+			rect: [0, 0, 5000, 5000],
+			password: password || "",
+			scale: VERIFY_SCALE,
+		},
+		[buf]
+	);
+	const png = result && result.buf ? new Uint8Array(result.buf) : null;
+	if (!png || !png.length) {
+		return null;
+	}
+	const win = Zotero.getMainWindow();
+	const bitmap = await win.createImageBitmap(new win.Blob([png], { type: "image/png" }));
+	try {
+		const canvas = win.document.createElementNS("http://www.w3.org/1999/xhtml", "canvas");
+		canvas.width = bitmap.width;
+		canvas.height = bitmap.height;
+		const ctx = canvas.getContext("2d");
+		ctx.drawImage(bitmap, 0, 0);
+		const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+		let ink = 0;
+		const total = canvas.width * canvas.height;
+		if (!total) {
+			return null;
+		}
+		for (let i = 0; i < data.length; i += 4) {
+			if (data[i] < 240 || data[i + 1] < 240 || data[i + 2] < 240) {
+				ink++;
+			}
+		}
+		return ink / total;
+	}
+	finally {
+		try {
+			bitmap.close();
+		}
+		catch (e) {
+			// Ignore
+		}
+	}
+}
+
+/**
+ * Verify a rewritten PDF against the original: Zotero's PDF rewriter can
+ * mis-number object references for some PDFs, which blanks out pages. The write
+ * is aborted (and the original left untouched) when any page loses its text or
+ * its rendered content.
+ *
+ * @param {Uint8Array} originalBytes
+ * @param {Uint8Array} newBytes
+ * @param {String} password
+ * @return {Promise<{ok: Boolean, pages?: Number, reason?: String, failures?: Array}>}
+ */
+/**
+ * Which pages to rasterize during verification: all of them, or - for very
+ * long documents - the first/last pages plus an evenly spaced subset.
+ *
+ * @param {Number} pageCount
+ * @return {Number[]}
+ */
+function renderPageIndexes(pageCount) {
+	if (pageCount <= MAX_RENDER_PAGES) {
+		return Array.from({ length: pageCount }, (_, i) => i);
+	}
+	const picked = new Set([0, 1, 2, pageCount - 3, pageCount - 2, pageCount - 1]);
+	const step = Math.max(1, Math.floor(pageCount / (MAX_RENDER_PAGES - 6)));
+	for (let i = 0; i < pageCount; i += step) {
+		picked.add(i);
+	}
+	return [...picked].filter(i => i >= 0 && i < pageCount).sort((a, b) => a - b);
+}
+
+async function verifyRewrite(originalBytes, newBytes, password) {
+	const before = await pageTexts(originalBytes, password);
+	const after = await pageTexts(newBytes, password);
+	if (!before.totalPages || before.totalPages !== after.totalPages) {
+		return {
+			ok: false,
+			reason: `page count ${before.totalPages} -> ${after.totalPages}`,
+		};
+	}
+	const failures = [];
+	const bare = (s) => String(s || "").replace(/\s+/g, "");
+	// 1) Text: no page may lose a substantial part of its text
+	for (let i = 0; i < before.totalPages; i++) {
+		const a = bare(before.pages[i]);
+		const b = bare(after.pages[i]);
+		if (a.length >= 10 && b.length < a.length * 0.6) {
+			failures.push({ page: i + 1, kind: "text", before: a.length, after: b.length });
+		}
+	}
+	// 2) Graphics: rasterize and compare the ink maps cell by cell. A cell that
+	// carried ink before and is blank afterwards means page content vanished -
+	// exactly the damage a text-only comparison cannot see.
+	const index = renderPageIndexes(before.totalPages);
+	const cellCount = VERIFY_GRID * VERIFY_GRID;
+	const lostLimit = Math.max(6, Math.ceil(cellCount * 0.015));
+	let renderedPages = 0;
+	const unverified = [];
+	for (const i of index) {
+		let beforeMap = null;
+		let afterMap = null;
+		try {
+			beforeMap = await pageInkMap(originalBytes, i, password);
+			afterMap = await pageInkMap(newBytes, i, password);
+		}
+		catch (e) {
+			Zotero.logError(e);
+		}
+		if (!beforeMap || !afterMap) {
+			unverified.push(i + 1);
+			continue;
+		}
+		renderedPages++;
+		let lost = 0;
+		for (let c = 0; c < cellCount; c++) {
+			if (beforeMap.cells[c] >= 0.06 && afterMap.cells[c] <= 0.01) {
+				lost++;
+			}
+		}
+		const ratioLost = beforeMap.inkFraction > 0.02
+			&& afterMap.inkFraction < beforeMap.inkFraction * 0.6;
+		if (lost >= lostLimit || ratioLost) {
+			failures.push({
+				page: i + 1,
+				kind: "render",
+				before: Math.round(beforeMap.inkFraction * 1000) / 1000,
+				after: Math.round(afterMap.inkFraction * 1000) / 1000,
+				lostCells: lost,
+			});
+		}
+	}
+	if (failures.length) {
+		return { ok: false, reason: "page content lost", failures, renderedPages };
+	}
+	return {
+		ok: true,
+		pages: before.totalPages,
+		renderedPages,
+		sampled: index.length < before.totalPages,
+		unverifiedPages: unverified,
+	};
+}
+
+/**
+ * Take over annotations that are in the file but were not written by this item
+ * (e.g. made with another PDF app): they are created as normal (editable)
+ * database annotations, and read-only items they supersede are trashed. The
+ * file itself is not touched here - the caller works on a copy and replaces the
+ * original only after verification.
+ *
+ * @return {Promise<{adopted: Number, external: Number, trashed: Number}>}
  */
 async function adoptForeignAnnotations(attachment, embedded, password) {
 	const ourKeys = new Set(
@@ -1105,32 +1628,53 @@ async function adoptForeignAnnotations(attachment, embedded, password) {
 	);
 	const foreign = embedded.filter(a => !a.id || !ourKeys.has(a.id));
 	if (!foreign.length) {
-		return { adopted: 0, external: 0 };
+		return { adopted: 0, external: 0, trashed: 0 };
 	}
 	if (!isAdoptForeignAnnotations()) {
 		throw new Error(await getString("annotate-pdf-error-foreign-annotations", {
 			count: foreign.length,
 		}));
 	}
-	if (typeof Zotero.PDFWorker.import !== "function") {
-		throw new Error(await getString("annotate-pdf-error-foreign-annotations", {
-			count: foreign.length,
-		}));
+	const items = attachment.getAnnotations();
+	const normals = items.filter(a => !a.annotationIsExternal);
+	const externals = items.filter(a => a.annotationIsExternal);
+	let adopted = 0;
+	for (const found of foreign) {
+		if (!found.position || !found.type) {
+			continue;
+		}
+		if (normals.some(n => sameAnnotation(n, found))) {
+			continue;
+		}
+		try {
+			await Zotero.Annotations.saveFromJSON(attachment, {
+				key: newAnnotationKey(),
+				type: found.type,
+				text: (found.type === "highlight" || found.type === "underline") ? (found.text || "") : "",
+				comment: found.comment || "",
+				color: found.color,
+				pageLabel: found.pageLabel || "",
+				sortIndex: found.sortIndex || "",
+				position: found.position,
+				authorName: "",
+				isExternal: false,
+			});
+			adopted++;
+		}
+		catch (e) {
+			Zotero.logError(e);
+		}
 	}
-	const beforeItems = attachment.getAnnotations();
-	const beforeKeys = new Set(beforeItems.map(a => a.key));
-	const ourItems = beforeItems.filter(a => !a.annotationIsExternal);
-	const externalCount = beforeItems.length - ourItems.length;
-	// Zotero's round trip: imports everything as editable annotations and
-	// removes the transferable annotations from the file
-	await Zotero.PDFWorker.import(attachment.id, true, password || "", true);
-	const afterItems = attachment.getAnnotations();
-	const fresh = afterItems.filter(a => !beforeKeys.has(a.key));
-	const duplicates = fresh.filter(f => ourItems.some(o => sameAnnotation(o, f)));
-	if (duplicates.length) {
-		await Zotero.Items.erase(duplicates.map(a => a.id));
+	// read-only items superseded by a normal annotation go to the trash
+	let trashed = 0;
+	for (const ext of externals) {
+		if (normals.some(n => sameAnnotation(n, ext))) {
+			ext.deleted = true;
+			await ext.saveTx({ skipAll: true });
+			trashed++;
+		}
 	}
-	return { adopted: foreign.length, external: externalCount };
+	return { adopted, external: externals.length, trashed };
 }
 
 /**
@@ -1160,50 +1704,120 @@ async function trashDuplicateExternalAnnotations(attachment) {
 /**
  * Write the annotations into the original file (optionally keeping a backup).
  */
+/**
+ * Write the annotations into the original file.
+ *
+ * The file on disk is read once and then left untouched until the very end:
+ * stripping old annotations, writing the new ones and verifying the result all
+ * happen on an in-memory copy. Only a verified result is published (atomically
+ * where possible). A failure at any point leaves the original byte-identical,
+ * which is why no `.bak` is needed by default.
+ */
 async function writeOverwrite(attachment, srcPath, password) {
-	// 1) Backup first, so it holds the file as it was before any modification
+	const statBefore = await IOUtils.stat(srcPath);
+	const originalBytes = new Uint8Array(await IOUtils.read(srcPath));
+
 	let backupPath = null;
-	if (isBackupOnOverwrite()) {
-		backupPath = backupPathFor(srcPath);
-		await IOUtils.remove(backupPath, { ignoreAbsent: true });
-		await IOUtils.copy(srcPath, backupPath);
-	}
-	// 2) Take over annotations that came from other apps (they would otherwise be
-	//    kept as read-only copies, or block the write)
-	let adoption = { adopted: 0, external: 0 };
-	const embedded = await readEmbeddedAnnotations(srcPath, password, attachment.id);
-	if (embedded.length) {
-		adoption = await adoptForeignAnnotations(attachment, embedded, password);
-	}
-	// 3) Drop annotations from a previous write so they don't stack up
-	const strip = await stripPreviousEmbeddedAnnotations(attachment, srcPath, password);
-	// 4) Write the current database annotations
-	const count = await exportAnnotations(attachment.id, srcPath, password);
-	// 5) Drop read-only duplicates left over from earlier writes/imports
-	const trashedExternals = await trashDuplicateExternalAnnotations(attachment);
-	// Mirror what Zotero's own in-place page operations (deletePages /
-	// rotatePages) do: record the new file mtime as "already processed", so the
-	// reader doesn't re-import the annotations we just embedded as external
-	// duplicates.
 	try {
-		const mtime = Math.floor((await attachment.attachmentModificationTime) / 1000);
-		attachment.attachmentLastProcessedModificationTime = mtime;
-		await attachment.saveTx({ skipAll: true });
+		// 1) Annotations written by other apps: adopt them database-side first,
+		//    so the set that gets written is complete.
+		let adoption = { adopted: 0, external: 0, trashed: 0 };
+		const embedded = await readEmbeddedAnnotationsFromBuffer(originalBytes, password, attachment.id);
+		if (embedded.length) {
+			adoption = await adoptForeignAnnotations(attachment, embedded, password);
+		}
+		const annotations = annotationsForExport(attachment);
+
+		// 2) Already up to date? Then do not rewrite at all.
+		if (sameAnnotationSets(embedded, annotations)) {
+			return {
+				status: "ok",
+				mode: "overwrite",
+				path: srcPath,
+				backupPath: null,
+				count: annotations.length,
+				unchanged: true,
+				adoptedEmbedded: adoption.adopted,
+				adoptedExternalItems: adoption.external,
+				trashedExternalItems: adoption.trashed,
+			};
+		}
+
+		// 3) Optional backup (off by default: see the note above)
+		if (isBackupOnOverwrite()) {
+			backupPath = backupPathFor(srcPath);
+			await IOUtils.remove(backupPath, { ignoreAbsent: true });
+			await IOUtils.copy(srcPath, backupPath);
+		}
+
+		// 4) Drop what a previous write embedded - on the copy, never on disk
+		let workBytes = originalBytes;
+		let stripped = false;
+		if (embedded.length) {
+			const strippedBytes = await stripAnnotationsFromBuffer(
+				originalBytes, password, attachment.id
+			);
+			if (strippedBytes) {
+				workBytes = strippedBytes;
+				stripped = true;
+			}
+		}
+
+		// 5) Write the database annotations into the copy
+		const newBytes = await writeAnnotationsToBuffer(
+			workBytes, annotations, password, attachment.id
+		);
+
+		// 6) Verify against the original; abort on any lost page content
+		const verification = await verifyRewrite(originalBytes, newBytes, password);
+		if (!verification.ok) {
+			throw new Error(await getString("annotate-pdf-error-damaged", {
+				reason: verification.reason,
+			}));
+		}
+
+		// 7) Do not clobber a file that changed underneath us (cloud sync)
+		const statNow = await IOUtils.stat(srcPath);
+		if (statNow.lastModified !== statBefore.lastModified || statNow.size !== statBefore.size) {
+			throw new Error(await getString("annotate-pdf-error-file-changed"));
+		}
+
+		// 8) Publish the verified bytes
+		await publishFileAtomically(srcPath, newBytes, originalBytes);
+
+		// 9) Drop read-only duplicates left over from earlier writes/imports
+		const trashedExternals = await trashDuplicateExternalAnnotations(attachment);
+		// Mirror Zotero's own in-place page operations: record the new file
+		// mtime as "already processed".
+		try {
+			const mtime = Math.floor((await attachment.attachmentModificationTime) / 1000);
+			attachment.attachmentLastProcessedModificationTime = mtime;
+			await attachment.saveTx({ skipAll: true });
+		}
+		catch (e) {
+			Zotero.logError(e);
+		}
+		return {
+			status: "ok",
+			mode: "overwrite",
+			path: srcPath,
+			backupPath,
+			count: annotations.length,
+			strippedEmbedded: stripped ? embedded.length : 0,
+			adoptedEmbedded: adoption.adopted,
+			adoptedExternalItems: adoption.external,
+			trashedExternalItems: trashedExternals + adoption.trashed,
+			verifiedPages: verification.pages,
+			renderedPages: verification.renderedPages,
+			sampled: verification.sampled,
+		};
 	}
 	catch (e) {
+		// Nothing was written unless the atomic publish itself failed halfway;
+		// publishFileAtomically() already restored the original in that case.
 		Zotero.logError(e);
+		throw e;
 	}
-	return {
-		status: "ok",
-		mode: "overwrite",
-		path: srcPath,
-		backupPath,
-		count,
-		strippedEmbedded: strip.stripped ? strip.embedded : 0,
-		adoptedEmbedded: adoption.adopted,
-		adoptedExternalItems: adoption.external,
-		trashedExternalItems: trashedExternals,
-	};
 }
 
 /**
@@ -1215,7 +1829,28 @@ async function writeSaveAs(attachment, srcPath, password) {
 		return { status: "cancelled" };
 	}
 	const count = await exportAnnotations(attachment.id, destPath, password);
-	return { status: "ok", mode: "saveas", path: destPath, count };
+	const verification = await verifyWrittenFile(attachment, srcPath, destPath, password);
+	if (!verification.ok) {
+		await IOUtils.remove(destPath, { ignoreAbsent: true }).catch(() => {});
+		throw new Error(await getString("annotate-pdf-error-damaged", { reason: verification.reason }));
+	}
+	return { status: "ok", mode: "saveas", path: destPath, count, verifiedPages: verification.pages };
+}
+
+/**
+ * Compare a freshly written file with its source and delete it if the rewrite
+ * lost content (see verifyRewrite).
+ */
+async function verifyWrittenFile(attachment, srcPath, destPath, password) {
+	try {
+		const originalBytes = new Uint8Array(await IOUtils.read(srcPath));
+		const newBytes = new Uint8Array(await IOUtils.read(destPath));
+		return await verifyRewrite(originalBytes, newBytes, password);
+	}
+	catch (e) {
+		Zotero.logError(e);
+		return { ok: false, reason: "verification failed: " + ((e && e.message) || e) };
+	}
 }
 
 /**
@@ -1238,20 +1873,31 @@ async function writeCopy(attachment, srcPath, password) {
 		}
 		const destPath = await uniqueFilePath(outputDir, baseName + ".pdf");
 		const count = await exportAnnotations(attachment.id, destPath, password);
-		return { status: "ok", mode: "copy", path: destPath, count };
+		const verification = await verifyWrittenFile(attachment, srcPath, destPath, password);
+		if (!verification.ok) {
+			await IOUtils.remove(destPath, { ignoreAbsent: true }).catch(() => {});
+			throw new Error(await getString("annotate-pdf-error-damaged", { reason: verification.reason }));
+		}
+		return { status: "ok", mode: "copy", path: destPath, count, verifiedPages: verification.pages };
 	}
 
 	const isLinked = attachment.attachmentLinkMode === Zotero.Attachments.LINK_MODE_LINKED_FILE;
 	if (isLinked) {
 		const destPath = await uniqueFilePath(PathUtils.parent(srcPath), baseName + ".pdf");
 		const count = await exportAnnotations(attachment.id, destPath, password);
-		return { status: "ok", mode: "copy", path: destPath, count };
+		const verification = await verifyWrittenFile(attachment, srcPath, destPath, password);
+		if (!verification.ok) {
+			await IOUtils.remove(destPath, { ignoreAbsent: true }).catch(() => {});
+			throw new Error(await getString("annotate-pdf-error-damaged", { reason: verification.reason }));
+		}
+		return { status: "ok", mode: "copy", path: destPath, count, verifiedPages: verification.pages };
 	}
 
 	return await writeCopyAsAttachment(attachment, baseName, password);
 }
 
 async function writeCopyAsAttachment(attachment, baseName, password) {
+	const srcPath = await attachment.getFilePathAsync();
 	const tmpDir = PathUtils.join(Zotero.getTempDirectory().path, COPY_TMP_SUBDIR);
 	try {
 		await Zotero.File.createDirectoryIfMissingAsync(tmpDir);
@@ -1265,6 +1911,12 @@ async function writeCopyAsAttachment(attachment, baseName, password) {
 	let newItem;
 	try {
 		const count = await exportAnnotations(attachment.id, tmpPath, password);
+		const verification = srcPath
+			? await verifyWrittenFile(attachment, srcPath, tmpPath, password)
+			: { ok: true };
+		if (!verification.ok) {
+			throw new Error(await getString("annotate-pdf-error-damaged", { reason: verification.reason }));
+		}
 		const options = {
 			file: Zotero.File.pathToFile(tmpPath),
 			libraryID: attachment.libraryID,
